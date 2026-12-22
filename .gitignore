@@ -1,0 +1,8 @@
+build/
+*.elf
+*.nacp
+*.nro
+tests/work/
+tests/nxshelf-host
+tests/nxshelf-ui
+tests/__pycache__/
