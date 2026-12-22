@@ -1,0 +1,99 @@
+name: Build
+
+# Every push to main and every pull request runs the tests and builds
+# nxshelf.nro. Pushing a tag such as v1.2.0 also publishes a release with the
+# NRO attached; the tag is where the version number comes from.
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run the PC build of the installer and UI against the test server
+        run: ./tests/run.sh
+
+      - name: Keep the rendered screens if a check failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-screens
+          path: tests/work/shots
+          if-no-files-found: ignore
+
+  build:
+    name: Build nxshelf.nro
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The devkitPro toolchain image, pinned to the build the app is developed
+    # with (devkitpro/devkita64 of 2026-02-19). To move to a newer toolchain,
+    # replace the digest with the one `docker pull devkitpro/devkita64` prints.
+    container:
+      image: devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Work out the version
+        id: version
+        run: .github/scripts/version.sh "$GITHUB_REF" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: make APP_VERSION="$VERSION"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nxshelf
+          path: nxshelf.nro
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: nxshelf
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" nxshelf.nro \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "NX Shelf $VERSION" \
+            --generate-notes \
+            --verify-tag \
+            "${flags[@]}"

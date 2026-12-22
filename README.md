@@ -21,7 +21,9 @@ Supported packages: **NSP, NSZ, XCI, XCZ** (games, updates and DLC).
 
 ## Install
 
-1. Copy `nxshelf.nro` to `sdmc:/switch/nxshelf/nxshelf.nro`.
+1. Download `nxshelf.nro` from the
+   [latest release](https://github.com/Filipe-Souza/nxshelf/releases/latest)
+   and copy it to `sdmc:/switch/nxshelf/nxshelf.nro`.
 2. Start it from the Homebrew Menu. Prefer starting the Homebrew Menu by
    holding **R** while launching any game (full-memory mode): the on-screen
    keyboard only works that way, and big transfers have more room. Album

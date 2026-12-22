@@ -15,7 +15,9 @@ BUILD       := build
 SOURCES     := source source/platform/nx
 APP_TITLE   := NX Shelf
 APP_AUTHOR  := nxshelf
-APP_VERSION := 1.1.0
+# Development builds carry this placeholder. A release takes its version from
+# its git tag: the workflow in .github/workflows passes APP_VERSION=<tag>.
+APP_VERSION := 0.0.0-dev
 
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS   := -g -Wall -Wextra -O2 -ffunction-sections $(ARCH) -D__SWITCH__ \
