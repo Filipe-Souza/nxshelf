@@ -150,13 +150,14 @@ static void p_working(void *ctx, bool on) {
 
 int main(int argc, char **argv) {
     Harness h = {.free_sd = -1, .free_nand = -1};
-    const char *font = NULL, *url = NULL, *key = NULL;
+    const char *font = NULL, *url = NULL, *key = NULL, *token = NULL;
     int i = 1;
     for (; i + 1 < argc && !strncmp(argv[i], "--", 2); i += 2) {
         if (!strcmp(argv[i], "--dir")) h.dir = argv[i + 1];
         else if (!strcmp(argv[i], "--font")) font = argv[i + 1];
         else if (!strcmp(argv[i], "--url")) url = argv[i + 1];
         else if (!strcmp(argv[i], "--key")) key = argv[i + 1];
+        else if (!strcmp(argv[i], "--token")) token = argv[i + 1];
         else if (!strcmp(argv[i], "--during-install")) h.during_install = argv[i + 1];
         else if (!strcmp(argv[i], "--free")) sscanf(argv[i + 1], "%lld,%lld", &h.free_sd, &h.free_nand);
     }
@@ -184,6 +185,7 @@ int main(int argc, char **argv) {
         snprintf(path, sizeof path, "%s/config.ini", config_dir);
         if ((f = fopen(path, "w"))) {
             fprintf(f, "url=%s\n", url);
+            if (token) fprintf(f, "token=%s\n", token);
             fclose(f);
         }
     }

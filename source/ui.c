@@ -552,9 +552,16 @@ static void open_library(void) {
         return;
     }
     show_busy("Connecting to the library" ELLIPSIS);
-    g_cat = catalog_load(g_cfg.url, err, sizeof err);
+    g_cat = catalog_load(g_cfg.url, g_cfg.token, err, sizeof err);
     if (g_cat && g_cat->count > 0) {
         covers_init(g_cat, g_cover_dir, TILE);
+        return;
+    }
+    if (http_auth_problem()[0]) {
+        // Kept out: the file list would be refused just the same.
+        catalog_free(g_cat);
+        g_cat = NULL;
+        set_message(true, "Could not open the library: %s", http_auth_problem());
         return;
     }
     // Not an indexer, or it has no game list to offer: browse the files.
@@ -597,6 +604,8 @@ static void leave_folder(void) {
 
 // ---------------------------------------------------------------- options
 
+#define OPTION_ROWS 5
+
 // Returns true if the library has to be reloaded.
 static bool options_screen(void) {
     const Hint hints[] = {{"A", "Change"}, {"B", "Back"}};
@@ -607,31 +616,38 @@ static bool options_screen(void) {
         if (dirty) {
             dirty = false;
             draw_top("Options");
-            const char *rows[4][2] = {
+            // Enough of the token to tell which one it is, never the secret part.
+            char token_note[48] = "(not set)";
+            if (g_cfg.token[0]) snprintf(token_note, sizeof token_note, "%.12s" ELLIPSIS "  (set)", g_cfg.token);
+            const char *rows[OPTION_ROWS][2] = {
                 {"Library address", g_cfg.url[0] ? g_cfg.url : "(not set)"},
+                {"Access token", token_note},
                 {"Install to", g_cfg.to_sd ? "SD card" : "System memory"},
                 {"Verify checksums", g_cfg.verify ? "On" : "Off"},
                 {"Reload library", ""},
             };
-            for (int i = 0; i < 4; i++) {
-                int y = 88 + i * 58;
-                if (i == sel) gfx_round_rect(&CV, MARGIN - 16, y, CONTENT_W + 32, 50, 10, COL_ROW);
-                gfx_text(&CV, MARGIN, y + 13, 22, COL_TEXT, rows[i][0], 0);
-                gfx_text(&CV, MARGIN + 280, y + 13, 22, i == sel ? COL_ACCENT : COL_DIM, rows[i][1], CONTENT_W - 280);
+            for (int i = 0; i < OPTION_ROWS; i++) {
+                int y = 84 + i * 54;
+                if (i == sel) gfx_round_rect(&CV, MARGIN - 16, y, CONTENT_W + 32, 48, 10, COL_ROW);
+                gfx_text(&CV, MARGIN, y + 12, 22, COL_TEXT, rows[i][0], 0);
+                gfx_text(&CV, MARGIN + 280, y + 12, 22, i == sel ? COL_ACCENT : COL_DIM, rows[i][1], CONTENT_W - 280);
             }
-            gfx_text(&CV, MARGIN, 344, 18, COL_DIM, "Address examples", 0);
-            gfx_text(&CV, MARGIN + 24, 374, 18, COL_DIM, "NSP Indexer (games with covers)", 0);
-            gfx_text(&CV, MARGIN + 360, 374, 18, COL_DIM, "http://192.168.1.10:8079/", 0);
-            gfx_text(&CV, MARGIN + 24, 402, 18, COL_DIM, "Web server folder or file index", 0);
-            gfx_text(&CV, MARGIN + 360, 402, 18, COL_DIM, "http://192.168.1.10/games/", 0);
-            gfx_text(&CV, MARGIN, 448, 18, COL_DIM,
+            gfx_text(&CV, MARGIN, 366, 18, COL_DIM, "Address examples", 0);
+            gfx_text(&CV, MARGIN + 24, 394, 18, COL_DIM, "NSP Indexer (games with covers)", 0);
+            gfx_text(&CV, MARGIN + 360, 394, 18, COL_DIM, "http://192.168.1.10:8079/", 0);
+            gfx_text(&CV, MARGIN + 24, 420, 18, COL_DIM, "Web server folder or file index", 0);
+            gfx_text(&CV, MARGIN + 360, 420, 18, COL_DIM, "http://192.168.1.10/games/", 0);
+            gfx_text(&CV, MARGIN, 458, 18, COL_DIM,
+                     "Access token: only if the library asks for one. It can also be put in the settings file (token=).",
+                     CONTENT_W);
+            gfx_text(&CV, MARGIN, 496, 18, COL_DIM,
                      g_have_header_key ? "Card images (XCI/XCZ): ready, header key found"
                                        : "Card images (XCI/XCZ): need prod.keys in the switch folder of the SD card",
                      CONTENT_W);
             snprintf(config_note, sizeof config_note, "Settings file: %s", g_config_path);
-            gfx_text(&CV, MARGIN, 476, 18, COL_DIM, config_note, CONTENT_W);
+            gfx_text(&CV, MARGIN, 522, 18, COL_DIM, config_note, CONTENT_W);
             if (!P->keyboard_available)
-                gfx_text_wrapped(&CV, MARGIN, 524, 18, COL_MARK,
+                gfx_text_wrapped(&CV, MARGIN, 560, 18, COL_MARK,
                                  "Applet mode: the on-screen keyboard is unavailable. Start NX Shelf by holding R while "
                                  "launching a game, or edit the settings file.",
                                  CONTENT_W, 2, 26);
@@ -640,8 +656,8 @@ static bool options_screen(void) {
         if (!frame()) break;
         unsigned k = read_keys();
         if (k & KEY_B) break;
-        if (k & KEY_UP) { sel = (sel + 3) % 4; dirty = true; }
-        if (k & KEY_DOWN) { sel = (sel + 1) % 4; dirty = true; }
+        if (k & KEY_UP) { sel = (sel + OPTION_ROWS - 1) % OPTION_ROWS; dirty = true; }
+        if (k & KEY_DOWN) { sel = (sel + 1) % OPTION_ROWS; dirty = true; }
         if (k & KEY_A) {
             dirty = true;
             note[0] = 0;
@@ -655,8 +671,24 @@ static bool options_screen(void) {
                     reload = true;
                 }
             } else if (sel == 1) {
-                g_cfg.to_sd = !g_cfg.to_sd;
+                // Starts from the current token so that a slip can be
+                // corrected; clearing the text removes the token.
+                char token[sizeof g_cfg.token];
+                str_copy(token, sizeof token, g_cfg.token);
+                if (!P->edit_text(P->ctx, "Access token", "nsp_...", token, sizeof token)) {
+                    if (!P->keyboard_available) snprintf(note, sizeof note, "Keyboard unavailable in applet mode.");
+                } else {
+                    char *t = token, *end = token + strlen(token);
+                    while (*t == ' ') t++;
+                    while (end > t && end[-1] == ' ') *--end = 0;
+                    if (strcmp(t, g_cfg.token) != 0) {
+                        str_copy(g_cfg.token, sizeof g_cfg.token, t);
+                        reload = true;
+                    }
+                }
             } else if (sel == 2) {
+                g_cfg.to_sd = !g_cfg.to_sd;
+            } else if (sel == 3) {
                 g_cfg.verify = !g_cfg.verify;
             } else {
                 reload = true;
@@ -880,8 +912,11 @@ static void draw_files(void) {
             snprintf(line, sizeof line, "or put it in %s as  url=http://...", g_config_path);
             gfx_text(&CV, MARGIN, 198, 20, COL_DIM, line, CONTENT_W);
         } else {
-            gfx_text(&CV, MARGIN, 120, 26, COL_TEXT, "The library is not available", 0);
-            gfx_text(&CV, MARGIN, 168, 20, COL_DIM, "Press Y to try again, or - for the options.", 0);
+            bool kept_out = http_auth_problem()[0] != 0;
+            gfx_text(&CV, MARGIN, 120, 26, COL_TEXT, kept_out ? "The library asks for an access token" : "The library is not available", 0);
+            gfx_text(&CV, MARGIN, 168, 20, COL_DIM,
+                     kept_out ? "Press - to open the options and enter the token, or Y to try again."
+                              : "Press Y to try again, or - for the options.", 0);
         }
         draw_message_or(NULL, hints + 3, 3);
         return;

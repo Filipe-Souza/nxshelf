@@ -5,6 +5,7 @@
 
 typedef struct {
     char url[512];   // where the library lives
+    char token[160]; // access token the library asks for, "" if none
     bool to_sd;      // install target: SD card (true) or system memory
     bool verify;     // check content checksums
     bool tls_verify; // validate HTTPS certificates

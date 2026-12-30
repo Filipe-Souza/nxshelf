@@ -35,8 +35,9 @@ typedef struct {
 } Catalog;
 
 // Returns NULL if the address is not an indexer (err is then left empty) or
-// the catalogue could not be read (err says why).
-Catalog *catalog_load(const char *address, char *err, size_t errlen);
+// the catalogue could not be read (err says why). token is the access token
+// to offer if the server asks for one ("" if there is none).
+Catalog *catalog_load(const char *address, const char *token, char *err, size_t errlen);
 void catalog_free(Catalog *c);
 // URL of a game's cover picture (malloc'd).
 char *catalog_art_url(const Catalog *c, const CatalogGame *g);

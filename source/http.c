@@ -7,6 +7,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "json.h"
+
 #define STREAM_BUF_SIZE (4u * 1024 * 1024)
 #define SKIP_AHEAD_MAX (1u * 1024 * 1024) // forward gaps below this are read and dropped
 #define MAX_RETRIES 6
@@ -36,12 +38,6 @@ static void apply_common(CURL *c, const char *url) {
     curl_easy_setopt(c, CURLOPT_HTTP_CONTENT_DECODING, 0L);
 }
 
-// ---------------------------------------------------------------- one-shot
-
-static long g_get_timeout = 60;
-
-void http_set_get_timeout(long seconds) { g_get_timeout = seconds; }
-
 typedef struct {
     Buf *out;
     size_t max;
@@ -58,7 +54,171 @@ static size_t get_write(char *ptr, size_t size, size_t nmemb, void *ud) {
     return buf_append(g->out, ptr, n) ? n : 0;
 }
 
-bool http_get(const char *url, Buf *out, size_t max_bytes, char **final_url, char *err, size_t errlen) {
+// If body is a JSON object with a text member of this name, returns a copy.
+static char *json_text_member(const Buf *body, const char *name) {
+    Json j;
+    Buf key = {0}, value = {0};
+    char *found = NULL;
+    json_init(&j, (const char *)body->data, body->len);
+    if (body->len && json_enter(&j, '{')) {
+        while (json_next_member(&j, &key)) {
+            if (!found && !strcmp((const char *)key.data, name) && json_peek(&j) == '"') {
+                if (json_string(&j, &value) && value.data) found = strdup((const char *)value.data);
+            } else json_skip(&j);
+        }
+    }
+    buf_free(&key);
+    buf_free(&value);
+    return found;
+}
+
+// ------------------------------------------------------------------ access
+//
+// A library may ask for an access token. The token is traded for a session
+// once; after that every request to that server carries the session. The
+// session is kept in memory only.
+
+static struct {
+    char *origin;    // "http://host:port" of the server the token is for; NULL = none
+    char *login_url;
+    char token[200];
+    char *header;    // "Authorization: Bearer <session>"; NULL while signed out
+    char problem[200];
+    bool refused;         // the server turned the token down: asking again is pointless
+    uint64_t retry_after; // no new sign-in attempt before this time
+} g_auth;
+
+void http_auth_configure(const char *endpoint, const char *token) {
+    free(g_auth.origin);
+    free(g_auth.login_url);
+    free(g_auth.header);
+    memset(&g_auth, 0, sizeof g_auth);
+    const char *host = endpoint ? strstr(endpoint, "://") : NULL;
+    if (!host) return;
+    host += 3;
+    size_t origin_len = (size_t)(host - endpoint) + strcspn(host, "/?#");
+    size_t n = strlen(endpoint);
+    g_auth.origin = malloc(origin_len + 1);
+    g_auth.login_url = malloc(n + 6);
+    if (!g_auth.origin || !g_auth.login_url) {
+        free(g_auth.origin);
+        free(g_auth.login_url);
+        g_auth.origin = g_auth.login_url = NULL;
+        return;
+    }
+    memcpy(g_auth.origin, endpoint, origin_len);
+    g_auth.origin[origin_len] = 0;
+    memcpy(g_auth.login_url, endpoint, n);
+    memcpy(g_auth.login_url + n, "?auth", 6);
+    // Tolerate blanks around a pasted or typed token.
+    while (token && isspace((unsigned char)*token)) token++;
+    str_copy(g_auth.token, sizeof g_auth.token, token ? token : "");
+    for (size_t len = strlen(g_auth.token); len && isspace((unsigned char)g_auth.token[len - 1]);) g_auth.token[--len] = 0;
+}
+
+const char *http_auth_problem(void) { return g_auth.problem; }
+
+// True for addresses on the server the token is for. The session never goes
+// anywhere else, whatever a link or a redirect points to.
+static bool auth_applies(const char *url) {
+    if (!g_auth.origin) return false;
+    size_t n = strlen(g_auth.origin);
+    return !strncmp(url, g_auth.origin, n) && (url[n] == '/' || url[n] == '?' || url[n] == 0);
+}
+
+// Adds the session to a request, if there is one and the address is ours.
+// The caller frees the list once the request is over.
+static struct curl_slist *auth_attach(CURL *c, const char *url) {
+    if (!g_auth.header || !auth_applies(url)) return NULL;
+    struct curl_slist *list = curl_slist_append(NULL, g_auth.header);
+    if (list) curl_easy_setopt(c, CURLOPT_HTTPHEADER, list);
+    return list;
+}
+
+// Trades the token for a session. On failure the reason is kept for
+// http_auth_problem().
+static bool auth_sign_in(void) {
+    free(g_auth.header);
+    g_auth.header = NULL;
+    if (!g_auth.token[0]) {
+        snprintf(g_auth.problem, sizeof g_auth.problem, "this library needs an access token (set it in Options)");
+        return false;
+    }
+    if (g_auth.refused || now_ms() < g_auth.retry_after) return false; // the reason on record still stands
+
+    // The token goes into a JSON text, so quote what JSON wants quoted.
+    char request[sizeof g_auth.token * 6 + 16];
+    size_t n = (size_t)snprintf(request, sizeof request, "{\"token\":\"");
+    for (const unsigned char *t = (const unsigned char *)g_auth.token; *t; t++) {
+        if (*t == '"' || *t == '\\') n += (size_t)snprintf(request + n, sizeof request - n, "\\%c", *t);
+        else if (*t < 0x20) n += (size_t)snprintf(request + n, sizeof request - n, "\\u%04x", *t);
+        else request[n++] = (char)*t;
+    }
+    snprintf(request + n, sizeof request - n, "\"}");
+
+    Buf body = {0};
+    GetCtx g = {&body, 64 * 1024, false};
+    char cerr[CURL_ERROR_SIZE] = "";
+    long code = 0;
+    CURLcode rc = CURLE_OUT_OF_MEMORY;
+    CURL *c = curl_easy_init();
+    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
+    if (c && headers) {
+        apply_common(c, g_auth.login_url);
+        // The token is for this address only: it is not sent on to wherever
+        // a redirect points.
+        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(c, CURLOPT_FAILONERROR, 0L); // a refusal says why in its body
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, request);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, get_write);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &g);
+        curl_easy_setopt(c, CURLOPT_ERRORBUFFER, cerr);
+        rc = curl_easy_perform(c);
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    }
+    if (c) curl_easy_cleanup(c);
+    curl_slist_free_all(headers);
+    memset(request, 0, sizeof request);
+
+    char *session = (rc == CURLE_OK && code == 200) ? json_text_member(&body, "session") : NULL;
+    if (session && session[0] && !strpbrk(session, "\r\n")) {
+        size_t len = strlen(session) + sizeof "Authorization: Bearer ";
+        if ((g_auth.header = malloc(len))) snprintf(g_auth.header, len, "Authorization: Bearer %s", session);
+    }
+    if (g_auth.header) {
+        g_auth.problem[0] = 0;
+    } else {
+        char *said = (rc == CURLE_OK) ? json_text_member(&body, "error") : NULL;
+        char why[120];
+        if (said && said[0]) snprintf(why, sizeof why, "%s", said);
+        else if (rc != CURLE_OK) snprintf(why, sizeof why, "%s", cerr[0] ? cerr : curl_easy_strerror(rc));
+        else if (code == 200) snprintf(why, sizeof why, "the server gave no session");
+        else snprintf(why, sizeof why, "server answered HTTP %ld", code);
+        snprintf(g_auth.problem, sizeof g_auth.problem, "%s: %s",
+                 code == 401 ? "access token refused" : "sign-in failed", why);
+        free(said);
+        g_auth.refused = code == 401;
+        g_auth.retry_after = now_ms() + 20000;
+    }
+    free(session);
+    buf_free(&body);
+    return g_auth.header != NULL;
+}
+
+// ---------------------------------------------------------------- one-shot
+
+static long g_get_timeout = 60;
+static long g_last_status = 0;
+
+void http_set_get_timeout(long seconds) { g_get_timeout = seconds; }
+long http_last_status(void) { return g_last_status; }
+
+static bool get_once(const char *url, Buf *out, size_t max_bytes, char **final_url, long *code, char *err,
+                     size_t errlen) {
+    *code = 0;
+    if (final_url) *final_url = NULL;
     CURL *c = curl_easy_init();
     if (!c) {
         snprintf(err, errlen, "out of memory");
@@ -68,6 +228,9 @@ bool http_get(const char *url, Buf *out, size_t max_bytes, char **final_url, cha
     GetCtx g = {out, max_bytes, false};
     out->len = 0;
     apply_common(c, url);
+    struct curl_slist *headers = auth_attach(c, url);
+    // A refusal is read like any answer, because it may say why.
+    curl_easy_setopt(c, CURLOPT_FAILONERROR, 0L);
     curl_easy_setopt(c, CURLOPT_HTTP_CONTENT_DECODING, 1L);
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(c, CURLOPT_TIMEOUT, g_get_timeout);
@@ -75,34 +238,48 @@ bool http_get(const char *url, Buf *out, size_t max_bytes, char **final_url, cha
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &g);
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, cerr);
     CURLcode rc = curl_easy_perform(c);
-    long code = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    if (final_url) {
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, code);
+    if (final_url && rc == CURLE_OK && *code < 400) {
         char *eff = NULL;
         curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
         *final_url = strdup(eff ? eff : url);
     }
     curl_easy_cleanup(c);
+    curl_slist_free_all(headers);
+    if (*code >= 400) {
+        char *said = (rc == CURLE_OK) ? json_text_member(out, "error") : NULL;
+        if (said && said[0]) snprintf(err, errlen, "server answered HTTP %ld: %s", *code, said);
+        else snprintf(err, errlen, "server answered HTTP %ld", *code);
+        free(said);
+        return false;
+    }
     if (rc != CURLE_OK) {
-        if (final_url) {
-            free(*final_url);
-            *final_url = NULL;
-        }
-        if (g.overflow)
-            snprintf(err, errlen, "response larger than %u KB", (unsigned)(max_bytes / 1024));
-        else if (rc == CURLE_HTTP_RETURNED_ERROR)
-            snprintf(err, errlen, "server answered HTTP %ld", code);
-        else
-            snprintf(err, errlen, "%s", cerr[0] ? cerr : curl_easy_strerror(rc));
+        if (g.overflow) snprintf(err, errlen, "response larger than %u KB", (unsigned)(max_bytes / 1024));
+        else snprintf(err, errlen, "%s", cerr[0] ? cerr : curl_easy_strerror(rc));
         return false;
     }
     return buf_terminate(out);
+}
+
+bool http_get(const char *url, Buf *out, size_t max_bytes, char **final_url, char *err, size_t errlen) {
+    long code = 0;
+    bool ok = get_once(url, out, max_bytes, final_url, &code, err, errlen);
+    if (!ok && code == 401 && auth_applies(url)) {
+        // Not signed in yet, or the session has ended.
+        if (auth_sign_in()) ok = get_once(url, out, max_bytes, final_url, &code, err, errlen);
+        else snprintf(err, errlen, "%s", g_auth.problem);
+    }
+    g_last_status = code;
+    return ok;
 }
 
 // ------------------------------------------------------------------ stream
 
 struct HttpStream {
     char *url;
+    char *target;      // where the bytes are fetched from; NULL until found out
+    bool renewed;      // already tried once to get past a refusal
+    struct curl_slist *headers;
     CURLM *multi;
     CURL *easy;        // NULL when no transfer is open
     bool finished;     // transfer ended (cleanly or not); buffer may still hold data
@@ -176,6 +353,8 @@ static void stream_stop(HttpStream *s) {
         curl_easy_cleanup(s->easy);
         s->easy = NULL;
     }
+    curl_slist_free_all(s->headers);
+    s->headers = NULL;
     s->finished = false;
     s->paused = false;
 }
@@ -186,6 +365,7 @@ void http_stream_close(HttpStream *s) {
     if (s->multi) curl_multi_cleanup(s->multi);
     free(s->buf);
     free(s->url);
+    free(s->target);
     free(s);
 }
 
@@ -195,6 +375,80 @@ void http_stream_set_cancel(HttpStream *s, HttpCancelFn fn, void *ctx) {
 }
 
 const char *http_stream_error(const HttpStream *s) { return s->err; }
+
+static size_t discard_write(char *ptr, size_t size, size_t nmemb, void *ud) {
+    (void)ptr;
+    (void)ud;
+    return size * nmemb;
+}
+
+// Finds out where a file's bytes come from. A server that keeps its files
+// in separate storage answers a request for one by pointing there. That hop
+// is taken here, by asking for a single byte, instead of leaving it to the
+// transfer: the request to the server carries the session, and the one to
+// the storage must not.
+static bool stream_resolve(HttpStream *s) {
+    if (s->target) return true;
+    if (!g_auth.header || !auth_applies(s->url)) {
+        s->target = strdup(s->url);
+        return s->target != NULL;
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        CURL *c = curl_easy_init();
+        if (!c) break;
+        long code = 0;
+        char *next = NULL;
+        s->cerr[0] = 0;
+        apply_common(c, s->url);
+        struct curl_slist *headers = auth_attach(c, s->url);
+        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(c, CURLOPT_FAILONERROR, 0L);
+        curl_easy_setopt(c, CURLOPT_RANGE, "0-0");
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, discard_write);
+        curl_easy_setopt(c, CURLOPT_ERRORBUFFER, s->cerr);
+        CURLcode rc = curl_easy_perform(c);
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+        if (rc == CURLE_OK && code >= 300 && code < 400) {
+            curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &next);
+            s->target = next ? strdup(next) : NULL;
+        } else if (rc == CURLE_OK && code < 300) {
+            s->target = strdup(s->url);
+        }
+        curl_easy_cleanup(c);
+        curl_slist_free_all(headers);
+        if (s->target) return true;
+        if (rc != CURLE_OK) {
+            snprintf(s->err, sizeof s->err, "%s", s->cerr[0] ? s->cerr : curl_easy_strerror(rc));
+            return false;
+        }
+        if (code == 401 && attempt == 0) {
+            // The session has ended: sign in again and ask once more.
+            if (auth_sign_in()) continue;
+            snprintf(s->err, sizeof s->err, "%s", g_auth.problem);
+            return false;
+        }
+        snprintf(s->err, sizeof s->err, "server answered HTTP %ld", code);
+        s->result = CURLE_HTTP_RETURNED_ERROR;
+        s->http_code = code;
+        return false;
+    }
+    snprintf(s->err, sizeof s->err, "out of memory");
+    return false;
+}
+
+// A refusal for lack of permission is worth one more go: the session may
+// have ended, or the link into the storage may have run out. Both are
+// renewed by finding the file again.
+static bool stream_renew(HttpStream *s) {
+    if (s->renewed || !auth_applies(s->url) || s->result != CURLE_HTTP_RETURNED_ERROR ||
+        (s->http_code != 401 && s->http_code != 403))
+        return false;
+    s->renewed = true;
+    free(s->target);
+    s->target = NULL;
+    return true;
+}
 
 // Drops any open transfer and starts a new one at file offset off.
 static bool stream_start(HttpStream *s, uint64_t off) {
@@ -207,7 +461,13 @@ static bool stream_start(HttpStream *s, uint64_t off) {
         snprintf(s->err, sizeof s->err, "out of memory");
         return false;
     }
-    apply_common(s->easy, s->url);
+    if (!stream_resolve(s)) {
+        curl_easy_cleanup(s->easy);
+        s->easy = NULL;
+        return false;
+    }
+    apply_common(s->easy, s->target);
+    s->headers = auth_attach(s->easy, s->target);
     curl_easy_setopt(s->easy, CURLOPT_BUFFERSIZE, 512L * 1024);
     curl_easy_setopt(s->easy, CURLOPT_WRITEFUNCTION, stream_write);
     curl_easy_setopt(s->easy, CURLOPT_WRITEDATA, s);
@@ -305,6 +565,10 @@ int64_t http_stream_size(HttpStream *s) {
         }
         if (s->total >= 0) break;
         if (s->finished || s->tail > s->head) {
+            if (s->finished && s->result != CURLE_OK && stream_renew(s)) {
+                if (!stream_start(s, 0)) break;
+                continue;
+            }
             // Response arrived but carried no usable length.
             if (s->finished && s->result != CURLE_OK)
                 describe_failure(s);
@@ -361,12 +625,18 @@ bool http_stream_read_at(HttpStream *s, uint64_t off, void *buf, size_t len) {
             len -= n;
             last_progress = now_ms();
             retries = 0;
+            s->renewed = false;
             continue;
         }
 
         // Need more data from the network.
         if (s->finished) {
             describe_failure(s);
+            if (stream_renew(s)) {
+                if (!stream_start(s, s->pos)) return false;
+                last_progress = now_ms();
+                continue;
+            }
             if (is_permanent(s) || ++retries > MAX_RETRIES) return false;
             usleep(500000u * (unsigned)retries);
             if (cancelled(s)) return false;
@@ -396,28 +666,51 @@ bool http_stream_read_at(HttpStream *s, uint64_t off, void *buf, size_t len) {
 struct HttpFetch {
     CURLM *multi;
     CURL *easy;
+    struct curl_slist *headers;
+    char *url;
+    size_t max;
+    bool renewed; // signed in again for this one already
     Buf body;
     GetCtx ctx;
     int state; // 0 running, 1 done, -1 failed
 };
 
-HttpFetch *http_fetch_start(const char *url, size_t max_bytes) {
-    HttpFetch *f = calloc(1, sizeof *f);
-    if (!f) return NULL;
-    f->multi = curl_multi_init();
-    f->easy = curl_easy_init();
-    if (!f->multi || !f->easy) {
-        http_fetch_free(f);
-        return NULL;
+static void fetch_end(HttpFetch *f) {
+    if (f->easy) {
+        curl_multi_remove_handle(f->multi, f->easy);
+        curl_easy_cleanup(f->easy);
+        f->easy = NULL;
     }
-    f->ctx = (GetCtx){&f->body, max_bytes, false};
-    apply_common(f->easy, url);
+    curl_slist_free_all(f->headers);
+    f->headers = NULL;
+}
+
+static bool fetch_begin(HttpFetch *f) {
+    fetch_end(f);
+    f->body.len = 0;
+    f->easy = curl_easy_init();
+    if (!f->easy) return false;
+    f->ctx = (GetCtx){&f->body, f->max, false};
+    apply_common(f->easy, f->url);
+    f->headers = auth_attach(f->easy, f->url);
     curl_easy_setopt(f->easy, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(f->easy, CURLOPT_WRITEFUNCTION, get_write);
     curl_easy_setopt(f->easy, CURLOPT_WRITEDATA, &f->ctx);
     if (curl_multi_add_handle(f->multi, f->easy) != CURLM_OK) {
         curl_easy_cleanup(f->easy);
         f->easy = NULL;
+        return false;
+    }
+    return true;
+}
+
+HttpFetch *http_fetch_start(const char *url, size_t max_bytes) {
+    HttpFetch *f = calloc(1, sizeof *f);
+    if (!f) return NULL;
+    f->multi = curl_multi_init();
+    f->url = strdup(url);
+    f->max = max_bytes;
+    if (!f->multi || !f->url || !fetch_begin(f)) {
         http_fetch_free(f);
         return NULL;
     }
@@ -429,8 +722,18 @@ int http_fetch_poll(HttpFetch *f) {
     int running = 0, left;
     if (curl_multi_perform(f->multi, &running) != CURLM_OK) return f->state = -1;
     CURLMsg *msg;
-    while ((msg = curl_multi_info_read(f->multi, &left)))
-        if (msg->msg == CURLMSG_DONE) f->state = msg->data.result == CURLE_OK ? 1 : -1;
+    while ((msg = curl_multi_info_read(f->multi, &left))) {
+        if (msg->msg != CURLMSG_DONE) continue;
+        long code = 0;
+        curl_easy_getinfo(f->easy, CURLINFO_RESPONSE_CODE, &code);
+        if (msg->data.result == CURLE_OK) return f->state = 1;
+        // The session ended while the app was open: sign in again, once.
+        if (code == 401 && !f->renewed && auth_applies(f->url)) {
+            f->renewed = true;
+            if (auth_sign_in() && fetch_begin(f)) return 0;
+        }
+        return f->state = -1;
+    }
     return f->state;
 }
 
@@ -438,11 +741,9 @@ const Buf *http_fetch_body(const HttpFetch *f) { return &f->body; }
 
 void http_fetch_free(HttpFetch *f) {
     if (!f) return;
-    if (f->easy) {
-        curl_multi_remove_handle(f->multi, f->easy);
-        curl_easy_cleanup(f->easy);
-    }
+    fetch_end(f);
     if (f->multi) curl_multi_cleanup(f->multi);
     buf_free(&f->body);
+    free(f->url);
     free(f);
 }

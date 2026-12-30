@@ -265,6 +265,56 @@ class Handler(http.server.BaseHTTPRequestHandler):
     content_url = "/content"
     art = {}     # title id -> bytes served for ?thumb=<id>
 
+    # /locked/ is the same indexer behind an access token, as NSP Indexer
+    # does it: POST ?auth trades the token for a session, everything else
+    # wants "Authorization: Bearer <session>".
+    token = "nsp_0123456789abcdef_" + "S" * 43
+    sessions = {}           # session -> requests it is still good for
+    session_uses = None     # how many requests a new session is good for (None: no limit)
+    locked_storage = False  # files are not sent, but pointed to on the second server (/store/)
+    store_origin = ""
+    links = {}              # storage link signature -> requests it is still good for
+    link_uses = None
+    auth_stats = {}
+
+    @staticmethod
+    def reset_auth(session_uses=None, locked_storage=False, link_uses=None):
+        Handler.sessions, Handler.links = {}, {}
+        Handler.session_uses, Handler.locked_storage, Handler.link_uses = session_uses, locked_storage, link_uses
+        # Emptied in place: the tests keep hold of this dictionary.
+        Handler.auth_stats.clear()
+        Handler.auth_stats.update({"logins": 0, "refused_logins": 0, "refused": 0, "lookups": 0, "store": 0,
+                                   "store_with_session": 0, "store_refused": 0, "locked": 0})
+
+    def send_json(self, status, data):
+        return self.send_body(json.dumps(data).encode(), "application/json", status=status)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if parsed.path != "/locked/" or parsed.query != "auth":
+            return self.send_error(404)
+        try:
+            token = json.loads(body).get("token")
+        except ValueError:
+            token = None
+        if token != Handler.token:
+            Handler.auth_stats["refused_logins"] += 1
+            return self.send_json(401, {"error": "Invalid token."})
+        Handler.auth_stats["logins"] += 1
+        session = os.urandom(18).hex() + "." + os.urandom(18).hex()
+        Handler.sessions[session] = float("inf") if Handler.session_uses is None else Handler.session_uses
+        return self.send_json(200, {"ok": True, "session": session, "expires": int(time.time()) + 43200})
+
+    def session_ok(self):
+        header = self.headers.get("Authorization", "")
+        session = header[7:] if header.startswith("Bearer ") else None
+        if Handler.sessions.get(session, 0) <= 0:
+            Handler.auth_stats["refused"] += 1
+            return False
+        Handler.sessions[session] -= 1
+        return True
+
     def log_message(self, *args):
         pass
 
@@ -280,11 +330,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/norange/"):
             norange, path = True, path[8:]
         host = self.headers.get("Host", "localhost")
-        if path == "/indexer/":
+        if path.startswith("/store/"):
+            # The storage behind the locked indexer. It knows nothing of
+            # sessions: a link is good by its signature alone.
+            Handler.auth_stats["store"] += 1
+            if self.headers.get("Authorization"):
+                Handler.auth_stats["store_with_session"] += 1
+            sig = urllib.parse.parse_qs(parsed.query).get("sig", [""])[0]
+            if Handler.links.get(sig, 0) <= 0:
+                Handler.auth_stats["store_refused"] += 1
+                return self.send_json(403, {"error": "link expired"})
+            Handler.links[sig] -= 1
+            path = path[6:]
+        locked = path == "/locked/" or path.startswith("/locked/files/")
+        if locked and (path != "/locked/" or parsed.query):
+            Handler.auth_stats["locked"] += 1
+            if not self.session_ok():
+                return self.send_json(401, {"error": "An access token is required.", "auth": "token"})
+        if path.startswith("/locked/files/"):
+            Handler.auth_stats["lookups"] += 1
+            path = path[len("/locked/files"):]
+            if Handler.locked_storage:
+                sig = os.urandom(8).hex()
+                Handler.links[sig] = float("inf") if Handler.link_uses is None else Handler.link_uses
+                self.send_response(302)
+                self.send_header("Location", Handler.store_origin + "/store" + urllib.parse.quote(path) + "?sig=" + sig)
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+        if path == "/indexer/" or locked and path == "/locked/":
             # Stand-in for NSP Indexer: same queries, files under /content.
             query = parsed.query
             if query == "config":
-                return self.send_body(json.dumps({"contentUrl": Handler.content_url, "version": "test", "switchIp": ""}).encode(),
+                content_url = "/locked/files" if locked else Handler.content_url
+                return self.send_body(json.dumps({"contentUrl": content_url, "version": "test", "switchIp": ""}).encode(),
                                       "application/json")
             if query == "titles":
                 body = json.dumps({"titles": Handler.titles, "unmatched": ["stray.nsp"]}).encode()
@@ -376,8 +454,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.dumps({"total": len(files), "files": files, "success": "test"}).encode()
         return self.send_body(body, "application/json", chunked=True)
 
-    def send_body(self, body, ctype, chunked=False):
-        self.send_response(200)
+    def send_body(self, body, ctype, chunked=False, status=200):
+        self.send_response(status)
         self.send_header("Content-Type", ctype)
         if chunked:
             self.send_header("Transfer-Encoding", "chunked")
@@ -548,7 +626,7 @@ def ui_tests(root, base, patch, dlc, card, put):
     d, out, shots = ui("games", ["idle:900", "shot:grid", "right", "right", "right", "right", "right", "shot:grid-moved",
                                  "a", "idle:5", "shot:page", "a", "shot:confirm", "a", "shot:summary", "a", "b",
                                  "down", "down", "idle:30", "shot:grid-scrolled", "y", "shot:files", "a", "shot:files-folder",
-                                 "b", "y", "minus", "down", "a", "shot:options", "b", "plus"],
+                                 "b", "y", "minus", "down", "down", "a", "shot:options", "b", "plus"],
                        url=indexer, extra=("--during-install", "progress", "--free", "%d,%d" % (200 * 2**20, 23 * 2**30)))
     for want in ("grid", "grid-moved", "page", "confirm", "progress", "summary", "grid-scrolled", "files",
                  "files-folder", "options"):
@@ -617,6 +695,74 @@ def ui_tests(root, base, patch, dlc, card, put):
     d, out, shots = ui("unreachable", ["shot:down", "plus"], url="http://127.0.0.1:9/")
     check(len(shots) == 1, "ui unreachable: expected 1 screen")
 
+    # --- a library behind an access token
+    locked = root + "/locked/"
+    stats = Handler.auth_stats
+    install_game = ["idle:900", "shot:grid", "right", "right", "right", "right", "right", "a", "idle:5", "a", "a",
+                    "shot:summary", "a", "plus"]
+    quiet_spot = tile_centre(7)  # a tile's place in the second row, clear of any text on the message screens
+
+    def no_session_on_disk(name, d):
+        for folder, _, files in os.walk(d):
+            for f in files:
+                data = open(os.path.join(folder, f), "rb").read()
+                check(not any(s.encode() in data for s in Handler.sessions), "%s: a session was written to %s" % (name, f))
+
+    # the right token: games, covers, and an install of game + update + DLC
+    Handler.reset_auth()
+    d, out, shots = ui("token", install_game, url=locked, extra=("--token", Handler.token))
+    check(len(shots) == 2 and near(shots["grid"].getpixel(tile_centre(0)), colors[0]), "token: the games and covers must show")
+    expect_contents("ui token", os.path.join(d, "installed-sd"), [base, patch, dlc])
+    check(stats["logins"] == 1 and stats["refused_logins"] == 0, "token: expected one sign-in, got %s" % stats)
+    check(stats["refused"] == 1, "token: only the first request may go out without a session, got %s" % stats)
+    check(stats["lookups"] >= 3, "token: the files must come through the locked route")
+    no_session_on_disk("token", d)
+
+    # no token: says so, shows nothing, and does not go looking for files
+    Handler.reset_auth()
+    d, out, shots = ui("token missing", ["shot:locked", "minus", "down", "type:  " + Handler.token + " ", "a",
+                                         "shot:options", "b", "idle:300", "shot:after", "plus"], url=locked)
+    check(len(shots) == 3, "token missing: expected 3 screens, got %d" % len(shots))
+    if len(shots) == 3:
+        check(near(shots["locked"].getpixel(quiet_spot), BACKGROUND), "token missing: nothing may be shown without a token")
+        check(near(shots["after"].getpixel(tile_centre(0)), colors[0]), "token missing: games not shown after entering the token")
+    saved = open(os.path.join(d, "config", "config.ini")).read()
+    check("token=" + Handler.token + "\n" in saved, "token missing: the token was not saved (trimmed) to the settings")
+    check(stats["logins"] == 1 and stats["refused_logins"] == 0, "token missing: must not sign in before a token is set: %s" % stats)
+
+    # a wrong token: refused once, said once, no hammering
+    Handler.reset_auth()
+    d, out, shots = ui("token wrong", ["idle:200", "shot:refused", "plus"], url=locked,
+                       extra=("--token", Handler.token[:-1] + "x"))
+    check(len(shots) == 1 and near(shots["refused"].getpixel(quiet_spot), BACKGROUND), "token wrong: nothing may be shown")
+    check(stats["refused_logins"] == 1 and stats["logins"] == 0, "token wrong: expected exactly one refused sign-in, got %s" % stats)
+    check(stats["locked"] == 1, "token wrong: no further requests after the refusal, got %s" % stats)
+
+    # sessions that end all the time: sign in again and carry on, in every kind of request
+    Handler.reset_auth(session_uses=3)
+    d, out, shots = ui("token short sessions", install_game, url=locked, extra=("--token", Handler.token))
+    check(len(shots) == 2 and near(shots["grid"].getpixel(tile_centre(11)), colors[11]), "short sessions: covers must still arrive")
+    expect_contents("ui token short sessions", os.path.join(d, "installed-sd"), [base, patch, dlc])
+    check(stats["logins"] > 3 and stats["refused_logins"] == 0, "short sessions: expected repeated sign-ins, got %s" % stats)
+    no_session_on_disk("token short sessions", d)
+
+    # files kept in separate storage: the session stays with the indexer
+    Handler.reset_auth(locked_storage=True)
+    d, out, shots = ui("token storage", install_game, url=locked, extra=("--token", Handler.token))
+    expect_contents("ui token storage", os.path.join(d, "installed-sd"), [base, patch, dlc])
+    check(stats["store"] >= 3 and stats["store_refused"] == 0, "storage: files must come from the storage: %s" % stats)
+    check(stats["store_with_session"] == 0, "storage: the session was sent to the storage %d times" % stats["store_with_session"])
+    check(stats["lookups"] == 3, "storage: each file should be looked up once, got %d" % stats["lookups"])
+    check(stats["logins"] == 1, "storage: expected one sign-in, got %s" % stats)
+
+    # storage links that run out, and sessions too: both are renewed
+    Handler.reset_auth(locked_storage=True, link_uses=2, session_uses=4)
+    d, out, shots = ui("token storage expiring", install_game, url=locked, extra=("--token", Handler.token))
+    expect_contents("ui token storage expiring", os.path.join(d, "installed-sd"), [base, patch, dlc])
+    check(stats["store_refused"] > 0 and stats["lookups"] > 3, "expiring links: expected renewals, got %s" % stats)
+    check(stats["store_with_session"] == 0, "expiring links: the session was sent to the storage")
+    Handler.reset_auth()
+
 
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
@@ -659,6 +805,11 @@ def main():
     put(".bad/corrupt.nsz", bytes(bad_z))
     put(".bad/garbage.nsp", rnd(100000))
 
+    Handler.reset_auth()
+    # A second address for the same handler: the "storage" of the locked indexer.
+    store = Server(("127.0.0.1", 0), Handler)
+    Handler.store_origin = "http://127.0.0.1:%d" % store.server_address[1]
+    threading.Thread(target=store.serve_forever, daemon=True).start()
     server = Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root = "http://127.0.0.1:%d" % server.server_port

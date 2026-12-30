@@ -210,7 +210,7 @@ static bool read_game(Json *j, Reader *r, CatalogGame *g, const char *id) {
     return ok;
 }
 
-Catalog *catalog_load(const char *address, char *err, size_t errlen) {
+Catalog *catalog_load(const char *address, const char *token, char *err, size_t errlen) {
     err[0] = 0;
     // The endpoint is the address without its query, e.g. "http://host/index.php".
     char *endpoint = strstr(address, "://") ? strdup(address) : concat("http://", address);
@@ -224,6 +224,8 @@ Catalog *catalog_load(const char *address, char *err, size_t errlen) {
         host = strstr(endpoint, "://") + 3;
     }
     size_t origin_len = (size_t)(host - endpoint) + strcspn(host, "/");
+    // If this server asks for an access token, this is what it gets.
+    http_auth_configure(endpoint, token);
 
     // ?config tells us where the files are served from. Anything that does
     // not answer with that is not an indexer.
@@ -233,6 +235,9 @@ Catalog *catalog_load(const char *address, char *err, size_t errlen) {
     Json j;
     bool is_indexer = url && http_get(url, &body, 1 << 20, NULL, quiet, sizeof quiet);
     free(url);
+    // Being kept out, or a server in trouble, is worth telling the user;
+    // "no such thing here" only means the address is not an indexer.
+    if (!is_indexer && url && (http_auth_problem()[0] || http_last_status() >= 500)) snprintf(err, errlen, "%s", quiet);
     if (is_indexer) {
         json_init(&j, (const char *)body.data, body.len);
         is_indexer = json_enter(&j, '{');

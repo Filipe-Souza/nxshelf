@@ -43,6 +43,7 @@ void config_load(Config *c, const char *path) {
     while (fgets(line, sizeof line, f)) {
         if (!split_line(line, &key, &value)) continue;
         if (!strcasecmp(key, "url")) str_copy(c->url, sizeof c->url, value);
+        else if (!strcasecmp(key, "token")) str_copy(c->token, sizeof c->token, value);
         else if (!strcasecmp(key, "storage")) c->to_sd = strcasecmp(value, "nand") != 0;
         else if (!strcasecmp(key, "verify")) c->verify = truthy(value);
         else if (!strcasecmp(key, "tls_verify")) c->tls_verify = truthy(value);
@@ -58,13 +59,16 @@ bool config_save(const Config *c, const char *path) {
             "# url: your library. Either an index (for NSP Indexer: http://<server>:<port>/index.php?tinfoil)\n"
             "#      or a plain web folder listing (http://<server>/games/).\n"
             "url=%s\n"
+            "# token: the access token, if the library asks for one (NSP Indexer: nsp_...).\n"
+            "#        Whoever can read this file can use the token, so keep the file to yourself.\n"
+            "token=%s\n"
             "# storage: sd or nand\n"
             "storage=%s\n"
             "# verify: check every file against its checksum before it is registered\n"
             "verify=%d\n"
             "# tls_verify: validate HTTPS certificates (leave 0 for self-signed home servers)\n"
             "tls_verify=%d\n",
-            c->url, c->to_sd ? "sd" : "nand", c->verify ? 1 : 0, c->tls_verify ? 1 : 0);
+            c->url, c->token, c->to_sd ? "sd" : "nand", c->verify ? 1 : 0, c->tls_verify ? 1 : 0);
     return fclose(f) == 0;
 }
 

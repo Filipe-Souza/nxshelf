@@ -12,12 +12,24 @@
 bool http_global_init(bool verify_tls);
 void http_global_cleanup(void);
 
+// ---- access tokens
+// Some libraries (NSP Indexer) only answer to holders of an access token.
+// This names such a server, by any address on it, and the token to offer
+// it. From then on a request that server refuses for lack of a session is
+// repeated after signing in with the token, and requests to it carry the
+// session. Nothing is sent to other servers. A NULL endpoint forgets it all.
+void http_auth_configure(const char *endpoint, const char *token);
+// Why the server would not let us in ("" if it did, or never asked).
+const char *http_auth_problem(void);
+
 // Fetches a whole (small) resource into out. Fails if it exceeds max_bytes.
 // On failure a human-readable reason is written to err. If final_url is not
 // NULL it receives the URL after redirects (malloc'd, caller frees).
 bool http_get(const char *url, Buf *out, size_t max_bytes, char **final_url, char *err, size_t errlen);
 // Overall time limit of http_get, 60 seconds unless changed.
 void http_set_get_timeout(long seconds);
+// HTTP status the last http_get ended with (0 if no answer arrived).
+long http_last_status(void);
 
 typedef struct HttpStream HttpStream;
 

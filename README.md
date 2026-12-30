@@ -67,10 +67,30 @@ edit by hand:
 
 ```ini
 url=http://192.168.1.10:8079/
+token=            # access token, if the library asks for one (see below)
 storage=sd        # sd or nand
 verify=1          # check every file against its SHA-256 before registering it
 tls_verify=0      # 1 to validate HTTPS certificates
 ```
+
+### Access token
+
+NSP Indexer can be closed to everyone without an access token (`nsp_...`,
+made on the server with `php tools/token.php mint <label>`). Enter it under
+**Options > Access token**, or, since 64 characters are a lot to type on a
+console, put it in the settings file from a computer as `token=nsp_...`.
+
+NX Shelf trades the token for a session when the library is opened and signs
+in again by itself when the session ends (after 12 hours, or when the server
+restarts). The session is kept in memory only. It is sent to the library's
+address and nowhere else: when the server keeps its files in object storage,
+the download itself goes to the storage without it.
+
+The token is stored as plain text in the settings file, so anyone with the SD
+card can read it; revoke it on the server if the card goes astray. Over plain
+`http://` the token can be read on the network, so use an `https://` address
+(and `tls_verify=1` if the certificate is a real one) when the network is not
+yours alone.
 
 ## Controls
 

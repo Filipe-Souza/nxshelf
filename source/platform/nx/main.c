@@ -58,6 +58,10 @@ static bool p_edit_text(void *ctx, const char *header, const char *guide, char *
     swkbdConfigSetHeaderText(&kbd, header);
     swkbdConfigSetGuideText(&kbd, guide);
     swkbdConfigSetInitialText(&kbd, text);
+    // One line, as long as the caller has room for (an access token is 64
+    // characters, an address can be longer).
+    swkbdConfigSetReturnButtonFlag(&kbd, 0);
+    swkbdConfigSetStringLenMax(&kbd, (u32)(len - 1 < 500 ? len - 1 : 500));
     char out[512] = {0};
     Result rc = swkbdShow(&kbd, out, sizeof out < len ? sizeof out : len);
     swkbdClose(&kbd);
