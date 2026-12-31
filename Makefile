@@ -11,7 +11,11 @@ TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libnx/switch_rules
 
 TARGET      := nxshelf
+# Object files and other scratch go to BUILD; what the build is for
+# (nxshelf.nro, with its .elf and .nacp) goes to RESULTS, which is also where
+# forwarder/build.sh puts its NSP.
 BUILD       := build
+RESULTS     := build_results
 SOURCES     := source source/platform/nx
 APP_TITLE   := NX Shelf
 APP_AUTHOR  := nxshelf
@@ -29,7 +33,7 @@ LIBDIRS  := $(PORTLIBS) $(LIBNX)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 #---------------------------------------------------------------------------------
-export OUTPUT  := $(CURDIR)/$(TARGET)
+export OUTPUT  := $(CURDIR)/$(RESULTS)/$(TARGET)
 export TOPDIR  := $(CURDIR)
 export VPATH   := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
 export DEPSDIR := $(CURDIR)/$(BUILD)
@@ -42,18 +46,18 @@ export INCLUDE := $(foreach dir,$(SOURCES),-I$(CURDIR)/$(dir)) \
                   -I$(CURDIR)/$(BUILD)
 export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 export APP_ICON := $(if $(wildcard $(CURDIR)/icon.jpg),$(CURDIR)/icon.jpg,$(LIBNX)/default_icon.jpg)
-export NROFLAGS += --icon=$(APP_ICON) --nacp=$(CURDIR)/$(TARGET).nacp
+export NROFLAGS += --icon=$(APP_ICON) --nacp=$(OUTPUT).nacp
 
 .PHONY: all clean $(BUILD)
 
 all: $(BUILD)
 
 $(BUILD):
-	@[ -d $@ ] || mkdir -p $@
+	@mkdir -p $@ $(RESULTS)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 clean:
-	@rm -fr $(BUILD) $(TARGET).nro $(TARGET).nacp $(TARGET).elf
+	@rm -fr $(BUILD) $(OUTPUT).nro $(OUTPUT).nacp $(OUTPUT).elf
 
 #---------------------------------------------------------------------------------
 else

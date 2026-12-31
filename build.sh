@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds nxshelf.nro inside the official devkitPro container, so no local
+# Builds build_results/nxshelf.nro inside the official devkitPro container, so no local
 # toolchain is needed. Usage: ./build.sh [make target]
 set -euo pipefail
 cd "$(dirname "$0")"

@@ -1,0 +1,82 @@
+diff --git a/source/main.c b/source/main.c
+index 78e4502..c754d97 100644
+--- a/source/main.c
++++ b/source/main.c
+@@ -3,7 +3,19 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ 
+-#define DEFAULT_NRO "sdmc:/hbmenu.nro"
++// NX Shelf forwarder: this loader starts NX Shelf instead of the Homebrew
++// Menu. These are the places it is looked for, in this order.
++static const char* const g_forwardPaths[] = {
++    "sdmc:/switch/nxshelf/nxshelf.nro",
++    "sdmc:/switch/nxshelf.nro",
++};
++// Given to the program after its own path, so that it knows it was started
++// from the HOME Menu. A title has to tell the system that it is ending before
++// its process goes away, or the console reports a crash; only the program can
++// do that, as the system session is its own. NX Shelf does it on seeing this.
++#define FORWARD_ARGUMENT " --from-home-menu"
++// Set once the forwarded program has been started.
++static bool g_forwarded = false;
+ 
+ const char g_noticeText[] =
+     "nx-hbloader " VERSION "\0"
+@@ -351,11 +363,37 @@ void loadNro(void)
+         g_nroAddr = g_nroSize = 0;
+     }
+ 
++    rc = fsdevMountSdmc();
++    if (R_FAILED(rc))
++        diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 404));
++
+     if (g_nextNroPath[0] == '\0')
+     {
+-        memcpy(g_nextNroPath, DEFAULT_NRO, sizeof(DEFAULT_NRO));
+-        memcpy(g_nextArgv,    DEFAULT_NRO, sizeof(DEFAULT_NRO));
++        // The forwarded program has come back here without asking for
++        // another one to be started, so it is one that does not know
++        // FORWARD_ARGUMENT. All that is left is to end the process, which
++        // the console will report as the software having closed on an error.
++        if (g_forwarded)
++            svcExitProcess();
++
++        // Take the first place where the program is. If it is nowhere, the
++        // first place is tried anyway and the open below reports it.
++        const char* path = g_forwardPaths[0];
++        for (size_t i = 0; i < sizeof(g_forwardPaths) / sizeof(g_forwardPaths[0]); i++)
++        {
++            int probe = open(g_forwardPaths[i], O_RDONLY);
++            if (probe >= 0)
++            {
++                close(probe);
++                path = g_forwardPaths[i];
++                break;
++            }
++        }
++        strncpy(g_nextNroPath, path, sizeof(g_nextNroPath) - 1);
++        strncpy(g_nextArgv,    path, sizeof(g_nextArgv) - sizeof(FORWARD_ARGUMENT));
++        strcat(g_nextArgv, FORWARD_ARGUMENT);
+     }
++    g_forwarded = true;
+ 
+     memcpy(g_argv, g_nextArgv, sizeof g_argv);
+ 
+@@ -367,15 +405,11 @@ void loadNro(void)
+     header = (NroHeader*) (nrobuf + sizeof(NroStart));
+     uint8_t*   rest   = (uint8_t*)   (nrobuf + sizeof(NroStart) + sizeof(NroHeader));
+ 
+-    rc = fsdevMountSdmc();
+-    if (R_FAILED(rc))
+-        diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 404));
+-
+     int fd = open(g_nextNroPath, O_RDONLY);
+     if (fd < 0)
+         diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 3));
+ 
+-    // Reset NRO path to load hbmenu by default next time.
++    // Reset the path: if the program does not set another, we are done.
+     g_nextNroPath[0] = '\0';
+ 
+     if (read(fd, start, sizeof(*start)) != sizeof(*start))

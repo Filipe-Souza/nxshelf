@@ -31,6 +31,9 @@ Supported packages: **NSP, NSZ, XCI, XCZ** (games, updates and DLC).
    file.
 3. Press **-** and enter your library address.
 
+To start it from the HOME Menu instead of the Homebrew Menu, build the
+[forwarder](#home-menu-icon-forwarder).
+
 Requirements: Atmosphère with the usual signature patches (the same ones your
 other backup installers need).
 
@@ -134,9 +137,12 @@ game. During an install, hold **B** for one second to cancel.
 ## Building
 
 ```sh
-./build.sh          # uses the devkitpro/devkita64 container -> nxshelf.nro
+./build.sh          # uses the devkitpro/devkita64 container
 ./tests/run.sh      # host build with sanitizers + end-to-end tests
 ```
+
+Everything that gets built ends up in `build_results/`: `nxshelf.nro` (with
+its `.elf` and `.nacp`) and, if you build it, the forwarder below.
 
 With a local devkitPro install: `make` (needs `switch-dev`, `switch-curl`,
 `switch-zstd`, `switch-zlib`, `switch-freetype`, `switch-libjpeg-turbo`).
@@ -145,6 +151,46 @@ The UI is plain software drawing into a 1280x720 buffer, using the console's
 built-in font. `tests/nxshelf-ui` runs the very same UI code on a PC from a
 list of button presses and writes the screens out as images, which is how its
 layout is checked without a console.
+
+### HOME Menu icon (forwarder)
+
+`./forwarder/build.sh` makes `build_results/nxshelf-forwarder.nsp`: a small
+title that puts NX Shelf on the HOME Menu with `poster.png` as its icon.
+Starting it runs the `nxshelf.nro` on the SD card, with the full memory of a game and the on-screen
+keyboard, and leaving NX Shelf returns to the HOME Menu. It contains no copy
+of the app, so updating NX Shelf is still just replacing the `.nro`.
+
+```sh
+./forwarder/build.sh                      # keys from ~/.switch/prod.keys
+./forwarder/build.sh /path/to/prod.keys   # or from anywhere else
+```
+
+- **It needs your own console's `prod.keys`.** A title the console accepts
+  has to be encrypted with keys only a console has, so there is no forwarder
+  among the releases and the NSP you build is for yourself: do not pass it
+  on. The keys file is only read, in a container that has no network, and
+  nothing from it is kept besides the NSP (`*.nsp` and `*.keys` are ignored
+  by git).
+- Install the NSP like any other, with DBI for example. It needs the same
+  signature patches as backups do.
+- The app is looked for at `sdmc:/switch/nxshelf/nxshelf.nro`, then at
+  `sdmc:/switch/nxshelf.nro`. If it is at neither, the console says the
+  software was closed because an error occurred.
+- Use it with an `nxshelf.nro` built from the same sources (any release after
+  0.1.0). The forwarder tells the app that it was started from the HOME Menu,
+  and the app then ends the title the way the system expects. An older
+  `.nro` works too, but leaving it makes the console say that the software
+  was closed because an error occurred.
+- `TITLE_ID=<16 hex digits>` and `VERSION=<x.y.z>` in front of the command
+  change the title's ID (default `014e5853484c0000`) and the version the
+  console shows (default `1.0.0`). `poster.png` may be any size; it is
+  cropped to a square and stored as a 256x256 JPEG.
+
+The title is [nx-hbloader](https://github.com/switchbrew/nx-hbloader) 2.4.5
+(ISC licence), the loader behind the Homebrew Menu, with
+`forwarder/nx-hbloader.patch` applied, packed by hacBrewPack 3.05 (GPL-2.0).
+Both are fetched at a fixed commit when the build container is made
+(`docker/forwarder.Dockerfile`); neither is part of this repository.
 
 ## Layout
 
@@ -164,6 +210,8 @@ source/              platform-neutral core (also built for the PC tests)
   platform/host/     OpenSSL crypto for the test build
 tests/               fixture generator, misbehaving test server, stand-in
                      indexer, scripted UI harness, checks
+forwarder/           HOME Menu forwarder: build script and the loader patch
+poster.png           the forwarder's icon
 ```
 
 ## Licence

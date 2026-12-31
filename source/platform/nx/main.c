@@ -119,9 +119,16 @@ static void fatal_screen(const char *what) {
     consoleExit(NULL);
 }
 
+// libnx's switch for how the program leaves: 0 returns to whatever loaded it
+// (the Homebrew Menu), 1 ends the title and goes to the HOME Menu.
+extern u32 __nx_applet_exit_mode;
+
 int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+    // The HOME Menu forwarder (forwarder/) passes this. There is no Homebrew
+    // Menu to return to then, and a title must tell the system it is ending,
+    // or the console says the software was closed because of an error.
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--from-home-menu") == 0) __nx_applet_exit_mode = 1;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&g_pad);
 

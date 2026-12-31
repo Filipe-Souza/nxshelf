@@ -1,4 +1,5 @@
 build/
+build_results/
 *.elf
 *.nacp
 *.nro
@@ -6,3 +7,5 @@ tests/work/
 tests/nxshelf-host
 tests/nxshelf-ui
 tests/__pycache__/
+*.nsp
+*.keys

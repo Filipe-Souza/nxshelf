@@ -1,7 +1,7 @@
 name: Build
 
 # Every push to main and every pull request runs the tests and builds
-# nxshelf.nro. Pushing a tag such as v1.2.0 also publishes a release with the
+# build_results/nxshelf.nro. Pushing a tag such as v1.2.0 also publishes a release with the
 # NRO attached; the tag is where the version number comes from.
 
 on:
@@ -65,7 +65,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: nxshelf
-          path: nxshelf.nro
+          path: build_results/nxshelf.nro
           if-no-files-found: error
 
   release:
